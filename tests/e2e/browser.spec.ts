@@ -670,6 +670,19 @@ test('all workspace layouts remain usable across phone, tablet and desktop width
 
 test('preview includes post context and workspace controls have consistent spacing', async ({ page }, testInfo) => {
   await signIn(page);
+  const widths = [1440, 1280, 1024, 768, 390, 320];
+  const measureSelects = (selectors: string[]) => page.evaluate(selectors => selectors.map(selector => {
+    const element = document.querySelector(selector);
+    if (!element) throw new Error('Missing select control');
+    const style = getComputedStyle(element);
+    const arrow = element.closest('.select-control')?.querySelector('svg');
+    return { height: element.getBoundingClientRect().height, paddingRight: parseFloat(style.paddingRight), arrowInset: arrow ? element.getBoundingClientRect().right - arrow.getBoundingClientRect().right : null };
+  }), selectors);
+  const dashboardControls = [];
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 900 });
+    dashboardControls.push(await measureSelects(['[aria-label="Account filter"]', '[aria-label="Date range"]']));
+  }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('button', { name: 'Create campaign', exact: true }).first().click();
   await chooseOption(page, 'Campaign account', '@northstar.studio · Demo');
@@ -684,27 +697,12 @@ test('preview includes post context and workspace controls have consistent spaci
   const commentBounds = await preview.getByRole('region', { name: 'Comments preview', exact: true }).boundingBox();
   expect(postBounds).not.toBeNull(); expect(commentBounds).not.toBeNull();
   if (postBounds && commentBounds) expect(postBounds.y + postBounds.height).toBeLessThanOrEqual(commentBounds.y + 1);
-  for (const width of [1440, 1280, 1024, 768, 390, 320]) {
+  for (const [index, width] of widths.entries()) {
     await page.setViewportSize({ width, height: 900 });
-    const measurements = await page.evaluate(() => {
-      const workspace = document.querySelector('.workspace-label');
-      const header = document.querySelector('.editor-title');
-      const workspaceText = workspace?.querySelector('strong');
-      const controls = ['[aria-label="Account filter"]', '[aria-label="Date range"]', '[aria-label="Campaign account"]'].map(selector => {
-        const element = document.querySelector(selector);
-        if (!element) throw new Error('Missing workspace control');
-        const style = getComputedStyle(element);
-        const arrow = element.closest('.select-control')?.querySelector('svg');
-        return { height: element.getBoundingClientRect().height, paddingRight: parseFloat(style.paddingRight), arrowInset: arrow ? element.getBoundingClientRect().right - arrow.getBoundingClientRect().right : null };
-      });
-      return { workspaceText: workspace?.textContent, workspaceIcons: workspace?.querySelectorAll('svg').length, headerMarkers: header?.querySelectorAll('.status i,.save-indicator').length, workspaceLineHeight: workspaceText?.getBoundingClientRect().height, workspaceTextLineHeight: workspaceText ? parseFloat(getComputedStyle(workspaceText).lineHeight) : null, controls };
-    });
-    expect.soft(measurements.workspaceText).not.toContain('Instagram automations');
-    expect.soft(measurements.workspaceIcons).toBe(0);
-    if (measurements.workspaceLineHeight && measurements.workspaceTextLineHeight) expect.soft(measurements.workspaceLineHeight).toBeLessThanOrEqual(measurements.workspaceTextLineHeight + 1);
-    expect.soft(measurements.headerMarkers).toBe(0);
-    expect.soft(new Set(measurements.controls.map(control => control.height)).size, 'Account, date and form controls must share one height').toBe(1);
-    for (const select of measurements.controls) {
+    const controls = [...dashboardControls[index], ...await measureSelects(['[aria-label="Campaign account"]'])];
+    await expect.soft(page.locator('.editor-title .status i,.editor-title .save-indicator')).toHaveCount(0);
+    expect.soft(new Set(controls.map(control => control.height)).size, 'Account, date and form controls must share one height').toBe(1);
+    for (const select of controls) {
       expect.soft(select.paddingRight).toBeGreaterThanOrEqual(32);
       expect.soft(select.arrowInset).toBeGreaterThanOrEqual(8);
     }
@@ -726,20 +724,13 @@ test('touch screens keep dropdowns, inputs and action buttons aligned', async ({
   try {
     const touch = await context.newPage();
     await touch.goto('/');
-    await touch.getByRole('button', { name: 'Create campaign', exact: true }).first().click();
     expect(await touch.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBeTruthy();
-    const sizes = await touch.evaluate(() => ['[aria-label="Account filter"]', '[aria-label="Date range"]', '[aria-label="Campaign account"]', '[aria-label="Campaign name"]', '.editor-actions .button'].map(selector => {
-      const element = document.querySelector(selector);
-      if (!element) throw new Error('Missing touch control');
-      return element.getBoundingClientRect().height;
-    }));
-    expect(new Set(sizes).size).toBe(1);
-    expect(sizes[0]).toBeGreaterThanOrEqual(40);
-    const bounds = await touch.evaluate(() => ({ scroll: document.documentElement.scrollWidth, width: document.documentElement.clientWidth }));
-    expect(bounds.scroll).toBeLessThanOrEqual(bounds.width + 1);
+    const filters = touch.locator('.global-filters [role=combobox]');
+    await expect(filters).toHaveCount(2);
+    const filterHeights = await filters.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().height));
     for (const width of [390, 320]) {
       await touch.setViewportSize({ width, height: 844 });
-      const labels = await touch.locator('.global-filters [role=combobox]').evaluateAll(elements => elements.map(element => {
+      const labels = await filters.evaluateAll(elements => elements.map(element => {
         const style = getComputedStyle(element);
         const canvas = document.createElement('canvas').getContext('2d');
         if (!canvas) throw new Error('Text measurement unavailable');
@@ -748,6 +739,20 @@ test('touch screens keep dropdowns, inputs and action buttons aligned', async ({
         return { value, required: canvas.measureText(value).width, available: element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) };
       }));
       for (const label of labels) expect(label.required, `${label.value} must remain readable at ${width}px`).toBeLessThanOrEqual(label.available + 1);
+    }
+    await touch.setViewportSize({ width: 390, height: 844 });
+    await touch.getByRole('button', { name: 'Create campaign', exact: true }).first().click();
+    const editorHeights = await touch.evaluate(() => ['[aria-label="Campaign account"]', '[aria-label="Campaign name"]', '.editor-actions .button'].map(selector => {
+      const element = document.querySelector(selector);
+      if (!element) throw new Error('Missing touch control');
+      return element.getBoundingClientRect().height;
+    }));
+    expect(new Set([...filterHeights, ...editorHeights]).size).toBe(1);
+    expect(filterHeights[0]).toBeGreaterThanOrEqual(40);
+    for (const width of [390, 320]) {
+      await touch.setViewportSize({ width, height: 844 });
+      const bounds = await touch.evaluate(() => ({ scroll: document.documentElement.scrollWidth, width: document.documentElement.clientWidth }));
+      expect(bounds.scroll).toBeLessThanOrEqual(bounds.width + 1);
       await touch.screenshot({ path: testInfo.outputPath(`touch-editor-${width}.png`), animations: 'disabled' });
     }
   } finally { await context.close(); }
@@ -826,4 +831,32 @@ test('workspace dropdowns filter by account and custom dates with the keyboard',
   await expect(page.getByLabel('From date')).toBeHidden();
   await chooseOption(page, 'Account filter', 'All accounts');
   await expect(account).toHaveText('All accounts');
+});
+
+test('campaign editor hides workspace filters and marks the current breadcrumb', async ({ page }) => {
+  await signIn(page);
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: /^Campaigns/ }).click();
+  await chooseOption(page, 'Account filter', '@northstar.studio · Demo');
+  await chooseOption(page, 'Date range', 'Custom dates');
+  await page.getByLabel('From date', { exact: true }).fill('2026-01-01');
+  await page.getByRole('button', { name: 'Create campaign', exact: true }).first().click();
+  await expect(page.getByRole('heading', { name: 'New campaign' })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Account filter' })).toHaveCount(0, { timeout: 1500 });
+  await expect(page.getByRole('combobox', { name: 'Date range' })).toHaveCount(0);
+  await expect(page.getByLabel('From date', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('To date', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('combobox', { name: 'Campaign account' })).toHaveText('@northstar.studio · Demo');
+  await expect(page.getByText('Personal workspace', { exact: true })).toHaveCount(0);
+  const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' });
+  await expect(breadcrumb).toHaveText('Campaigns/Campaign editor');
+  await expect(breadcrumb.locator('[aria-current="page"]')).toHaveText('Campaign editor');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(breadcrumb.getByText('Campaign editor', { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole('button', { name: 'Back to campaigns' }).click();
+  await expect(breadcrumb).toHaveText('Campaigns');
+  await expect(breadcrumb.locator('[aria-current="page"]')).toHaveText('Campaigns');
+  await expect(page.getByRole('combobox', { name: 'Account filter' })).toHaveText('@northstar.studio · Demo');
+  await expect(page.getByRole('combobox', { name: 'Date range' })).toHaveText('Custom dates');
+  await expect(page.getByLabel('From date', { exact: true })).toHaveValue('2026-01-01');
 });

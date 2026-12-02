@@ -32,19 +32,6 @@
     padding: var(--space-5) var(--space-4);
   }
 
-  .workspace-label {
-    margin-left: var(--space-3);
-    margin-right: var(--space-3);
-    padding: var(--space-2) var(--space-2);
-  }
-
-  .workspace-label strong {
-    font-size: var(--text-sm);
-    white-space: nowrap;
-    line-height: 1.3;
-    flex: 1;
-  }
-
   .sidebar nav button {
     font-size: var(--text-md);
     padding: var(--space-2) var(--space-3);
@@ -365,10 +352,6 @@
     gap: var(--space-2);
   }
 
-  .breadcrumb>span:last-child {
-    display: none;
-  }
-
   .global-filters {
     gap: var(--space-2);
     margin-left: auto;
@@ -428,18 +411,6 @@
     padding: var(--space-3) var(--page-gutter);
     gap: var(--space-3);
     min-height: 64px;
-  }
-
-  .topbar .breadcrumb>span:first-child {
-    display: none;
-  }
-
-  .topbar .breadcrumb>strong {
-    display: none;
-  }
-
-  .topbar .breadcrumb {
-    font-size: var(--text-sm);
   }
 
   .global-filters .select-control {
@@ -710,18 +681,6 @@
     border-radius: var(--radius-sm);
   }
 
-  .workspace-label {
-    margin: 0 var(--space-4) var(--space-5);
-    padding: var(--space-3);
-  }
-
-  .workspace-label strong {
-    font-size: var(--text-md);
-    white-space: nowrap;
-    line-height: 1.3;
-    flex: 1;
-  }
-
   .demo-shortcut {
     padding: var(--space-3);
   }
@@ -774,23 +733,7 @@
     padding-top: 0;
   }
 
-  .topbar .breadcrumb {
-    display: none;
-    font-size: var(--text-sm);
-  }
-
-  .topbar .breadcrumb>strong {
-    display: inline;
-    font-size: var(--text-md);
-  }
-
-  .breadcrumb {
-    gap: var(--space-1);
-    font-size: 0;
-    color: transparent;
-  }
-
-  .breadcrumb>span:not(:first-child) {
+  .breadcrumb:not(.editor-breadcrumb) {
     display: none;
   }
 
@@ -1788,10 +1731,6 @@
 
   .topbar-left {
     gap: 2px;
-  }
-
-  .topbar .breadcrumb strong {
-    font-size: var(--text-sm);
   }
 
   .global-filters {
