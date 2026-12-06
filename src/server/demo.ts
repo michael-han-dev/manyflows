@@ -9,7 +9,13 @@ import { bindNext } from './meta';
 export const demo = new Hono<AppEnv>();
 demo.use('/api/demo/*', async (c, next) => { if (!demoAllowed(c.env, c.req.url)) throw new ApiError(404, 'Local simulator is disabled.'); await next(); });
 async function demoAccount(env: Env, id: string) { const account = requireValue(await one<AccountRow>(env, `${accountSelect} WHERE id=?`, id)); if (account.mode !== 'demo') throw new ApiError(403, 'The simulator only accepts demo accounts.'); return account; }
-async function ingest(env: Env, payload: unknown) { const raw = JSON.stringify(payload); const secret = env.META_APP_SECRET ?? 'local-demo-signature-secret'; const ids = await ingestSigned(env, raw, `sha256=${await hmac(secret, raw)}`, secret); await drain(env); return ids; }
+async function ingest(env: Env, payload: unknown) {
+  const raw = JSON.stringify(payload);
+  const secret = env.META_APP_SECRET ?? 'local-demo-signature-secret';
+  const events = await ingestSigned(env, raw, `sha256=${await hmac(secret, raw)}`, secret);
+  await drain(env);
+  return events.map(event => event.id);
+}
 demo.post('/api/demo/seed', async c => {
   const time = await now(c.env);
   await c.env.DB.batch([

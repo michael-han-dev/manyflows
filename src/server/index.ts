@@ -23,8 +23,13 @@ app.get('/webhooks/instagram', c => {
 app.post('/webhooks/instagram', async c => {
   const body = await c.req.arrayBuffer();
   if (body.byteLength > 1000000) throw new ApiError(400, 'Webhook body is too large.');
-  await ingestSigned(c.env, body, c.req.header('x-hub-signature-256') ?? '');
-  c.executionCtx.waitUntil(dispatch(c.env));
+  const events = await ingestSigned(c.env, body, c.req.header('x-hub-signature-256') ?? '');
+  const [event] = events;
+  if (events.length === 1 && event?.kind === 'response' && event.payload) {
+    c.executionCtx.waitUntil(processJob(c.env, event.id));
+  } else {
+    c.executionCtx.waitUntil(dispatch(c.env));
+  }
   return c.json({ ok: true });
 });
 app.get('/r/:token', async c => {

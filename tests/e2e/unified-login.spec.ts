@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
@@ -7,6 +7,13 @@ import { z } from 'zod';
 import { defaultCampaign } from '../../src/shared/domain';
 
 const accountsSchema = z.object({ accounts: z.array(z.object({ id: z.string(), status: z.string(), mode: z.string() })) });
+
+async function deliverWebhook(request: APIRequestContext, entry: unknown) {
+  const raw = JSON.stringify({ object: 'instagram', entry: [entry] });
+  const signature = createHmac('sha256', 'e2e-meta-secret').update(raw).digest('hex');
+  const response = await request.post('/webhooks/instagram', { data: raw, headers: { 'content-type': 'application/json', 'x-hub-signature-256': `sha256=${signature}` } });
+  expect(response.ok(), await response.text()).toBeTruthy();
+}
 
 async function login(request: APIRequestContext) {
   expect((await request.post('/api/login', { data: { password: 'e2e-local-password' } })).ok()).toBeTruthy();
@@ -192,4 +199,76 @@ test('live follow lookup validates Meta booleans, repeats for nonfollowers and r
     if (scenario === 'follow_false') await respond(senderId, payload(runId, 'follow'));
     expect(JSON.parse(database(`SELECT COUNT(*) AS n FROM messages WHERE run_id='${runId}' AND text='Verified live resource'`))[0]?.n).toBe(1);
   }
+});
+
+test('an Instagram button delivers one resource while an unrelated queued send is blocked', async ({ request }) => {
+  await login(request);
+  expect(await connect(request, 'success')).toBe('connected');
+  expect((await request.post('/api/demo/seed')).ok()).toBeTruthy();
+  const suffix = randomUUID().slice(0, 8);
+  const keyword = `delivery${suffix}`;
+  const senderId = `example_reader_${suffix}`;
+  const accountId = 'example_ig_2';
+  const blockerAccountId = 'demo-notes';
+  expect((await request.post('/api/demo/pacing', { data: { accountId: blockerAccountId, milliseconds: 0 } })).ok()).toBeTruthy();
+  const publish = async (accountId: string) => {
+    const input = defaultCampaign(accountId);
+    input.publicReply = false;
+    input.matching.include = [keyword];
+    const response = await request.post('/api/campaigns', { data: input });
+    expect(response.status(), await response.text()).toBe(201);
+    const { id } = z.object({ id: z.string() }).parse(await response.json());
+    expect((await request.post(`/api/campaigns/${id}/publish`)).ok()).toBeTruthy();
+    return id;
+  };
+  const campaignId = await publish(accountId);
+  const blockerCampaignId = await publish(blockerAccountId);
+  const snapshot = z.object({
+    runs: z.array(z.object({ id: z.string(), campaignId: z.string(), state: z.string() })),
+    messages: z.array(z.object({ runId: z.string().nullable(), direction: z.string(), status: z.string(), text: z.string(), createdAt: z.number() })),
+    actions: z.array(z.object({ runId: z.string(), status: z.string(), attempts: z.number() })),
+  });
+  const state = async () => {
+    const response = await request.get('/api/bootstrap');
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return snapshot.parse(await response.json());
+  };
+  const comment = (id: string, from: string, media: string) => deliverWebhook(request, {
+    id, changes: [{ field: 'comments', value: { id: `example_comment_${suffix}`, from: { id: from }, media: { id: media }, text: keyword } }],
+  });
+  await comment(accountId, senderId, 'example_media');
+  await expect.poll(async () => (await state()).runs.find(run => run.campaignId === campaignId)?.state).toBe('waiting');
+  const current = await state();
+  const run = current.runs.find(run => run.campaignId === campaignId);
+  if (!run) throw new Error('The opening DM did not create a conversation.');
+  const opening = current.messages.find(message => message.runId === run.id && message.direction === 'out' && message.status === 'accepted');
+  if (!opening) throw new Error('The opening DM was not accepted.');
+  await expect.poll(Date.now).toBeGreaterThanOrEqual(opening.createdAt + 1000);
+  const payload = z.array(z.object({ token: z.string() })).parse(JSON.parse(database(`SELECT token FROM response_tokens WHERE run_id='${run.id}' AND node_id='opening'`)))[0]?.token;
+  if (!payload) throw new Error('The opening DM did not create a response button.');
+
+  const barrier = { accountId: blockerAccountId, nodeId: 'opening' };
+  const barrierState = async () => {
+    const response = await request.get('/api/demo/send-barrier', { params: barrier });
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return z.object({ state: z.string() }).parse(await response.json()).state;
+  };
+  const resourceMessages = async () => (await state()).messages.filter(message =>
+    message.runId === run.id && message.direction === 'out' && message.text === 'Here is your guide. Enjoy!');
+  expect((await request.post('/api/demo/send-barrier', { data: { ...barrier, mode: 'arm' } })).ok()).toBeTruthy();
+  try {
+    await comment(blockerAccountId, 'demo-user:queued-reader', 'demo-reel-notes');
+    await expect.poll(barrierState).toBe('blocked');
+    const postback = { id: accountId, messaging: [{ sender: { id: senderId }, recipient: { id: accountId }, timestamp: Date.now(), postback: { mid: `example_response_${suffix}`, payload, title: 'Send me the guide' } }] };
+    await Promise.all([deliverWebhook(request, postback), deliverWebhook(request, postback)]);
+    await expect.poll(async () => (await resourceMessages()).map(message => message.status), { timeout: 4000 }).toEqual(['accepted']);
+    expect(await barrierState()).toBe('blocked');
+  } finally {
+    expect((await request.post('/api/demo/send-barrier', { data: { ...barrier, mode: 'release' } })).ok()).toBeTruthy();
+  }
+  await expect.poll(async () => (await state()).runs.find(run => run.campaignId === blockerCampaignId)?.state).toBe('waiting');
+  await expect.poll(async () => (await state()).runs.find(item => item.id === run.id)?.state).toBe('complete');
+  expect((await state()).actions.filter(action => action.runId === run.id).map(action => [action.status, action.attempts]))
+    .toEqual([['succeeded', 1], ['succeeded', 1]]);
+  expect(await resourceMessages()).toHaveLength(1);
 });
