@@ -33,11 +33,14 @@ app.post('/webhooks/instagram', async c => {
   return c.json({ ok: true });
 });
 app.get('/r/:token', async c => {
-  const link = await one<{ token: string; account_id: string; campaign_id: string; run_id: string; contact_id: string; destination: string }>(c.env, 'SELECT * FROM links WHERE token=?', c.req.param('token'));
+  const token = c.req.param('token');
+  const link = await one<{ destination: string }>(c.env, 'SELECT destination FROM links WHERE token=?', token);
   if (!link || !/^https?:\/\//.test(link.destination)) return c.text('Link not found.', 404);
   const userAgent = c.req.header('User-Agent') ?? '';
   const automated = /bot|crawler|spider|preview|facebookexternalhit|meta-externalagent|whatsapp|slack|discord|telegram/i.test(userAgent) || c.req.header('Purpose') === 'prefetch' || c.req.header('Sec-Purpose')?.includes('prefetch') || c.req.method === 'HEAD';
-  await run(c.env, 'INSERT INTO clicks(id,account_id,campaign_id,run_id,contact_id,link_id,automated,created_at) VALUES(?,?,?,?,?,?,?,?)', uid(), link.account_id, link.campaign_id, link.run_id, link.contact_id, link.token, automated ? 1 : 0, await now(c.env));
+  const recorded = await run(c.env, `INSERT INTO clicks(id,account_id,campaign_id,run_id,contact_id,link_id,automated,created_at)
+    SELECT ?,account_id,campaign_id,run_id,contact_id,token,?,? FROM links WHERE token=?`, uid(), automated ? 1 : 0, await now(c.env), token);
+  if (!recorded.meta.changes) return c.text('Link not found.', 404);
   c.header('Cache-Control', 'no-store, private, max-age=0'); c.header('Pragma', 'no-cache'); c.header('Referrer-Policy', 'no-referrer');
   return c.redirect(link.destination, 302);
 });

@@ -5,6 +5,7 @@ import { ActivityLogIcon as Activity, ArrowRightIcon as ArrowRight, CheckIcon as
 import { defaultCampaign, type Bootstrap, type Campaign, type CampaignInput, type Media } from '../shared/domain';
 import { ApiError, campaignSchema, getBootstrap, getSession, request } from './api';
 import { CampaignEditor } from './components/CampaignEditor';
+import { DeleteDataDialog } from './components/DeleteDataDialog';
 import { Overview } from './components/Overview';
 import { DemoStudio } from './components/DemoStudio';
 import { ActivityView, Campaigns, Contacts, Content, Inbox, Settings } from './components/Views';
@@ -31,6 +32,7 @@ export default function App() {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [data, setData] = useState<Bootstrap | null>(null);
   const [page, setPage] = useState<Page>('overview');
+  const [deletingCampaign, setDeletingCampaign] = useState<{ campaign: Campaign; dirty: boolean } | null>(null);
   const [accountId, setAccountId] = useState('');
   const [period, setPeriod] = useState('30');
   const [from, setFrom] = useState(''); const [to, setTo] = useState('');
@@ -52,10 +54,19 @@ export default function App() {
   const queryString = query.size ? `?${query.toString()}` : '';
   const currentQuery = useRef(queryString);
   currentQuery.current = queryString;
+  const campaignDeletionRevision = useRef(0);
 
   const refresh = useCallback(async (quiet = false) => {
+    const revision = campaignDeletionRevision.current;
     if (!quiet) setRefreshing(true);
-    try { const fresh = await getBootstrap(queryString); if (currentQuery.current === queryString) { setData(fresh); if (!quiet) setError(null); } return fresh; }
+    try {
+      const fresh = await getBootstrap(queryString);
+      if (currentQuery.current === queryString && campaignDeletionRevision.current === revision) {
+        setData(fresh);
+        if (!quiet) setError(null);
+      }
+      return fresh;
+    }
     catch (error) { if (error instanceof ApiError && error.status === 401) { setAuth('unauthenticated'); setData(null); } else if (!quiet) setError(error instanceof Error ? error.message : 'The workspace could not be loaded.'); throw error; }
     finally { if (!quiet) setRefreshing(false); }
   }, [queryString]);
@@ -84,10 +95,11 @@ export default function App() {
   useEffect(() => { if (data && accountId && !data.accounts.some(account => account.id === accountId)) setAccountId(''); }, [data, accountId]);
   useEffect(() => { if (!notice) return; const timeout = window.setTimeout(() => setNotice(null), 5000); return () => window.clearTimeout(timeout); }, [notice]);
 
-  async function mutate(path: string, body?: unknown, method = 'POST') {
+  async function mutate(path: string, body?: unknown, method = 'POST', onConfirmed?: () => void) {
     setBusy(true);
     try {
       const payload = await request(path, { method, body });
+      onConfirmed?.();
       await refresh(true).catch(error => {
         if (error instanceof ApiError && error.status === 401) return;
         const confirmed = campaignSchema.safeParse(payload);
@@ -139,6 +151,27 @@ export default function App() {
     setEditor({ kind: 'existing', campaign: copy }); setPage('campaigns'); setNotice('A separate draft copy is ready to edit.');
   }
 
+  async function deleteCampaign(id: string) {
+    await mutate(`/api/campaigns/${encodeURIComponent(id)}`, { confirmation: 'DELETE' }, 'DELETE', () => {
+      campaignDeletionRevision.current++;
+      setData(current => {
+        if (!current) return current;
+        const removedRuns = new Set(current.runs.filter(run => run.campaignId === id).map(run => run.id));
+        return {
+          ...current,
+          campaigns: current.campaigns.filter(campaign => campaign.id !== id),
+          runs: current.runs.filter(run => run.campaignId !== id),
+          actions: current.actions.filter(action => !removedRuns.has(action.runId)),
+          clicks: current.clicks.filter(click => click.campaignId !== id),
+          messages: current.messages.map(message => message.runId && removedRuns.has(message.runId) ? { ...message, runId: null } : message),
+        };
+      });
+      leaveEditor('campaigns');
+      setDeletingCampaign(null);
+      setNotice('Campaign permanently deleted.');
+    });
+  }
+
   async function sync(id?: string) {
     const ids = id ? [id] : data?.accounts.filter(account => !accountId || account.id === accountId).map(account => account.id) ?? [];
     for (const id of ids) await mutate(`/api/accounts/${encodeURIComponent(id)}/sync`);
@@ -146,7 +179,7 @@ export default function App() {
   }
 
   if (auth === 'checking') return <div className="loading-screen"><ManyflowsLogo /><Spinner /><p>Opening your workspace…</p></div>;
-  if (auth === 'unauthenticated') return <Login initialError={sessionError} onLogin={() => { setSessionError(null); setAuth('authenticated'); }} />;
+  if (auth === 'unauthenticated') return <Login initialError={sessionError} onLogin={() => { setDeletingCampaign(null); setSessionError(null); setAuth('authenticated'); }} />;
   const currentCampaign = editor?.kind === 'existing' ? data?.campaigns.find(campaign => campaign.id === editor.campaign.id) ?? editor.campaign : null;
   const activeAccount = data?.accounts.find(account => account.id === accountId);
   const demoVisible = data?.accounts.some(account => account.mode === 'demo' && (!accountId || account.id === accountId));
@@ -161,7 +194,16 @@ export default function App() {
         <div className="account-select"><Select label="Account filter" value={accountId} onValueChange={setAccountId} options={[{ value: '', label: 'All accounts' }, ...accountOptions(data?.accounts ?? [], true)]} /></div>
         <Select className="date-select" label="Date range" value={period} onValueChange={setPeriod} options={dateRanges} />
       </div>}
-    </header>{!editor && period === 'custom' && <div className="custom-dates"><label>From<input aria-label="From date" type="date" value={from} max={to || undefined} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="To date" type="date" value={to} min={from || undefined} onChange={event => setTo(event.target.value)} /></label><span>Applies to recorded activity and metrics.</span></div>}{demoVisible && <div className="demo-banner"><Icon icon={FlaskConical} size={15} /><span><strong>Demo workspace</strong> · Sample content insights and simulated sends. No Instagram messages are sent.</span><button onClick={() => setStudio({})}>Open demo studio<Icon icon={ArrowRight} size={14} /></button></div>}{data && !data.configuration.metaConfigured && !demoVisible && <div className="configuration-banner"><Icon icon={ShieldCheck} size={15} /><span>Connect your own Meta app to start live automations.</span><button onClick={() => navigate('settings')}>View setup<Icon icon={ArrowRight} size={14} /></button></div>}<main id="main-content" tabIndex={-1} className={editor ? 'main-content editor-content' : 'main-content'}>{error && <div className="alert error global-error" role="alert"><span>{error}</span><IconButton aria-label="Dismiss error" onClick={() => setError(null)}><Icon icon={X} size={16} /></IconButton></div>}{!data ? refreshing ? <div className="loading-panel"><Spinner /><p>Loading your workspace…</p></div> : <Empty title="Your workspace could not be loaded" text="Check that the local API is running, then try again." action={<Button variant="primary" onClick={() => void refresh().catch(() => undefined)}>Try again</Button>} /> : editor ? <CampaignEditor key={editor.kind === 'new' ? 'new' : editor.campaign.id} campaign={currentCampaign} initial={editor.kind === 'new' ? editor.input : editor.campaign.draft} accounts={data.accounts} media={data.media} onBack={() => navigate('campaigns')} onDirtyChange={setEditorDirty} onSave={saveCampaign} onPause={async () => { if (currentCampaign) { const paused = campaignSchema.parse(await mutate(`/api/campaigns/${encodeURIComponent(currentCampaign.id)}/pause`)); setEditor({ kind: 'existing', campaign: paused }); } }} onDuplicate={async id => { if (currentCampaign) await duplicate(currentCampaign, id); }} /> : page === 'overview' ? <Overview data={data} accountId={accountId} onCreate={() => create()} onCampaigns={() => navigate('campaigns')} onActivity={() => navigate('activity')} onDemo={() => setStudio({})} /> : page === 'campaigns' ? <Campaigns data={data} onCreate={() => create()} onEdit={campaign => setEditor({ kind: 'existing', campaign })} onAction={(campaign, operation) => { if (operation === 'duplicate') void action(() => duplicate(campaign, campaign.accountId)); else void action(() => mutate(`/api/campaigns/${encodeURIComponent(campaign.id)}/${operation}`), operation === 'pause' ? 'Campaign paused for new entries.' : 'Campaign published.'); }} /> : page === 'content' ? <Content data={data} onAttach={media => create(media)} onSync={() => void action(() => sync())} busy={busy} /> : page === 'inbox' ? <Inbox data={data} onDemo={(username, accountId) => setStudio({ username, accountId })} /> : page === 'contacts' ? <Contacts data={data} onDelete={async id => { await mutate(`/api/contacts/${encodeURIComponent(id)}`, { confirmation: 'DELETE' }, 'DELETE'); setNotice('Contact data permanently deleted.'); }} /> : page === 'activity' ? <ActivityView data={data} onRetry={async id => { await mutate(`/api/jobs/${encodeURIComponent(id)}/retry`, {}); setNotice('Processing retry scheduled.'); }} /> : <Settings data={data} accountId={accountId} onDelete={async id => { await mutate(`/api/accounts/${encodeURIComponent(id)}`, { confirmation: 'DELETE' }, 'DELETE'); if (accountId === id) setAccountId(''); setNotice('Account data permanently deleted from this application.'); }} onSync={id => void action(() => sync(id))} onDemo={() => setStudio({})} busy={busy} />}</main><footer className="app-footer"><span><span className="connection-dot" />{activeAccount ? `@${activeAccount.username}` : 'All accounts'}{demoVisible ? ' · Demo data' : ' · Private workspace'}</span></footer></div>{notice && <div className="toast" role="status"><Icon icon={Check} size={17} />{notice}<IconButton aria-label="Dismiss notification" onClick={() => setNotice(null)}><Icon icon={X} size={15} /></IconButton></div>}{pendingPage !== null && <UnsavedChangesDialog onCancel={() => setPendingPage(null)} onDiscard={() => leaveEditor(pendingPage)} />}{studio && data?.configuration.demoEnabled && <DemoStudio data={data} initialUsername={studio.username} initialAccountId={studio.accountId ?? accountId} onClose={() => setStudio(null)} mutate={async (path, body) => { await mutate(path, body); }} />}</div>;
+    </header>{!editor && period === 'custom' && <div className="custom-dates"><label>From<input aria-label="From date" type="date" value={from} max={to || undefined} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="To date" type="date" value={to} min={from || undefined} onChange={event => setTo(event.target.value)} /></label><span>Applies to recorded activity and metrics.</span></div>}{demoVisible && <div className="demo-banner"><Icon icon={FlaskConical} size={15} /><span><strong>Demo workspace</strong> · Sample content insights and simulated sends. No Instagram messages are sent.</span><button onClick={() => setStudio({})}>Open demo studio<Icon icon={ArrowRight} size={14} /></button></div>}{data && !data.configuration.metaConfigured && !demoVisible && <div className="configuration-banner"><Icon icon={ShieldCheck} size={15} /><span>Connect your own Meta app to start live automations.</span><button onClick={() => navigate('settings')}>View setup<Icon icon={ArrowRight} size={14} /></button></div>}<main id="main-content" tabIndex={-1} className={editor ? 'main-content editor-content' : 'main-content'}>{error && <div className="alert error global-error" role="alert"><span>{error}</span><IconButton aria-label="Dismiss error" onClick={() => setError(null)}><Icon icon={X} size={16} /></IconButton></div>}{!data ? refreshing ? <div className="loading-panel"><Spinner /><p>Loading your workspace…</p></div> : <Empty title="Your workspace could not be loaded" text="Check that the local API is running, then try again." action={<Button variant="primary" onClick={() => void refresh().catch(() => undefined)}>Try again</Button>} /> : editor ? <CampaignEditor key={editor.kind === 'new' ? 'new' : editor.campaign.id} campaign={currentCampaign} initial={editor.kind === 'new' ? editor.input : editor.campaign.draft} accounts={data.accounts} media={data.media} onBack={() => navigate('campaigns')} onDirtyChange={setEditorDirty} onSave={saveCampaign} onPause={async () => { if (currentCampaign) { const paused = campaignSchema.parse(await mutate(`/api/campaigns/${encodeURIComponent(currentCampaign.id)}/pause`)); setEditor({ kind: 'existing', campaign: paused }); } }} onDuplicate={async id => { if (currentCampaign) await duplicate(currentCampaign, id); }} onDelete={(campaign, dirty) => setDeletingCampaign({ campaign, dirty })} /> : page === 'overview' ? <Overview data={data} accountId={accountId} onCreate={() => create()} onCampaigns={() => navigate('campaigns')} onActivity={() => navigate('activity')} onDemo={() => setStudio({})} /> : page === 'campaigns' ? <Campaigns data={data} onCreate={() => create()} onEdit={campaign => setEditor({ kind: 'existing', campaign })} onAction={(campaign, operation) => { if (operation === 'duplicate') void action(() => duplicate(campaign, campaign.accountId)); else void action(() => mutate(`/api/campaigns/${encodeURIComponent(campaign.id)}/${operation}`), operation === 'pause' ? 'Campaign paused for new entries.' : 'Campaign published.'); }} onDelete={campaign => setDeletingCampaign({ campaign, dirty: false })} /> : page === 'content' ? <Content data={data} onAttach={media => create(media)} onSync={() => void action(() => sync())} busy={busy} /> : page === 'inbox' ? <Inbox data={data} onDemo={(username, accountId) => setStudio({ username, accountId })} /> : page === 'contacts' ? <Contacts data={data} onDelete={async id => { await mutate(`/api/contacts/${encodeURIComponent(id)}`, { confirmation: 'DELETE' }, 'DELETE'); setNotice('Contact data permanently deleted.'); }} /> : page === 'activity' ? <ActivityView data={data} onRetry={async id => { await mutate(`/api/jobs/${encodeURIComponent(id)}/retry`, {}); setNotice('Processing retry scheduled.'); }} /> : <Settings data={data} accountId={accountId} onDelete={async id => { await mutate(`/api/accounts/${encodeURIComponent(id)}`, { confirmation: 'DELETE' }, 'DELETE'); if (accountId === id) setAccountId(''); setNotice('Account data permanently deleted from this application.'); }} onSync={id => void action(() => sync(id))} onDemo={() => setStudio({})} busy={busy} />}</main><footer className="app-footer"><span><span className="connection-dot" />{activeAccount ? `@${activeAccount.username}` : 'All accounts'}{demoVisible ? ' · Demo data' : ' · Private workspace'}</span></footer></div>{notice && <div className="toast" role="status"><Icon icon={Check} size={17} />{notice}<IconButton aria-label="Dismiss notification" onClick={() => setNotice(null)}><Icon icon={X} size={15} /></IconButton></div>}
+      {deletingCampaign && <DeleteDataDialog
+        kind="campaign"
+        name={deletingCampaign.campaign.name}
+        accountUsername={data?.accounts.find(account => account.id === deletingCampaign.campaign.accountId)?.username}
+        dirty={deletingCampaign.dirty}
+        onClose={() => setDeletingCampaign(null)}
+        onConfirm={() => deleteCampaign(deletingCampaign.campaign.id)}
+      />}
+      {pendingPage !== null && <UnsavedChangesDialog onCancel={() => setPendingPage(null)} onDiscard={() => leaveEditor(pendingPage)} />}{studio && data?.configuration.demoEnabled && <DemoStudio data={data} initialUsername={studio.username} initialAccountId={studio.accountId ?? accountId} onClose={() => setStudio(null)} mutate={async (path, body) => { await mutate(path, body); }} />}</div>;
 }
 
 function ManyflowsLogo() { return <div className="brand-logo"><svg width="29" height="29" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M4 6h13c6 0 10 3.5 10 8.5S23 23 17 23h-3l-7 5V16h10c2 0 3-1 3-2.5S19 11 17 11H4V6Z" fill="currentColor" /><path d="M4 18h5v5H4v-5Z" fill="currentColor" opacity=".45" /></svg><span>manyflows<span className="logo-period">.</span></span></div>; }

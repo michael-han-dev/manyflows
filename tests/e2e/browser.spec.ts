@@ -535,6 +535,68 @@ test('contact CSV neutralizes a collected spreadsheet formula', async ({ page })
   expect(csv).not.toContain(',"=HYPERLINK(');
 });
 
+test('the owner can cancel or confirm deletion of a saved draft from the campaign list', async ({ page }) => {
+  await signIn(page);
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: /^Campaigns/ }).click();
+  await page.getByRole('button', { name: 'Create campaign', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'More campaign actions' })).toHaveCount(0);
+  const name = `Draft to delete ${randomUUID()}`;
+  await page.getByRole('textbox', { name: 'Campaign name', exact: true }).fill(name);
+  await page.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to campaigns' }).click();
+
+  const menu = page.getByRole('button', { name: `More actions for ${name}`, exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Delete campaign', exact: true });
+  const confirm = dialog.getByRole('button', { name: 'Permanently delete campaign', exact: true });
+  await menu.click();
+  await page.getByRole('menuitem', { name: 'Delete campaign', exact: true }).click();
+  await expect(dialog.getByText(name, { exact: true })).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Type DELETE' }).fill('delete');
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(menu).toBeFocused();
+
+  await menu.click();
+  await page.getByRole('menuitem', { name: 'Delete campaign', exact: true }).click();
+  await dialog.getByRole('textbox', { name: 'Type DELETE' }).fill('DELETE');
+  await confirm.click();
+  await expect(dialog).toBeHidden();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByText('Campaign permanently deleted.')).toBeVisible();
+});
+
+test('deleting from a dirty editor returns to the list when the workspace refresh fails', async ({ page }) => {
+  await signIn(page);
+  const fixture = await publishFixture(page);
+  await page.reload();
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: /^Campaigns/ }).click();
+  await page.getByRole('row').filter({ hasText: fixture.input.name }).getByRole('button').first().click();
+  const name = page.getByRole('textbox', { name: 'Campaign name', exact: true });
+  await name.fill('Unsaved campaign edits');
+
+  const dialog = page.getByRole('dialog', { name: 'Delete campaign', exact: true });
+  const menu = page.getByRole('button', { name: 'More campaign actions', exact: true });
+  await menu.click();
+  await page.getByRole('menuitem', { name: 'Delete campaign', exact: true }).click();
+  await expect(dialog.getByText('Your unsaved edits will be discarded.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(name).toHaveValue('Unsaved campaign edits');
+
+  await page.route(/\/api\/bootstrap(?:\?|$)/, route => route.abort());
+  await menu.click();
+  await page.getByRole('menuitem', { name: 'Delete campaign', exact: true }).click();
+  await dialog.getByRole('textbox', { name: 'Type DELETE' }).fill('DELETE');
+  await dialog.getByRole('button', { name: 'Permanently delete campaign', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Campaigns', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('row').filter({ hasText: fixture.input.name })).toHaveCount(0);
+  await expect(page.getByText('Campaign permanently deleted.')).toBeVisible();
+  const saved = campaignsSchema.parse(await (await page.request.get('/api/bootstrap')).json());
+  expect(saved.campaigns.some(campaign => campaign.id === fixture.id)).toBeFalsy();
+});
+
 test('the owner deletes a contact through an explicit confirmation', async ({ page }) => {
   await signIn(page);
   const fixture = await publishFixture(page);

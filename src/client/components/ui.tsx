@@ -39,9 +39,24 @@ export function Toggle({ label, hint, checked, onChange }: { label: string; hint
   return <label className="toggle-row" htmlFor={id}><span><strong id={`${id}-label`}>{label}</strong>{hint && <small id={`${id}-hint`}>{hint}</small>}</span><Switch.Root id={id} type="button" className="switch" checked={checked} onCheckedChange={onChange} aria-labelledby={`${id}-label`} aria-describedby={hint ? `${id}-hint` : undefined}><Switch.Thumb className="switch-thumb" /></Switch.Root></label>;
 }
 
-export function Dialog({ title, onClose, children, wide = false }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+export function Dialog({ title, onClose, children, wide = false, dismissible = true }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; dismissible?: boolean }) {
   const previousFocus = useRef(document.activeElement);
-  return <Modal.Root open onOpenChange={open => { if (!open) onClose(); }}><Modal.Portal><Modal.Overlay className="dialog-overlay" /><Modal.Content className={`dialog ${wide ? 'dialog-wide' : ''}`} aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (previousFocus.current instanceof HTMLElement && previousFocus.current.isConnected) previousFocus.current.focus(); }}><div className="dialog-header"><Modal.Title asChild><h2>{title}</h2></Modal.Title><Modal.Close asChild><IconButton aria-label="Close dialog"><Icon icon={Cross2Icon} /></IconButton></Modal.Close></div><div className="dialog-content">{children}</div></Modal.Content></Modal.Portal></Modal.Root>;
+  return <Modal.Root open onOpenChange={open => { if (!open && dismissible) onClose(); }}>
+    <Modal.Portal>
+      <Modal.Overlay className="dialog-overlay" />
+      <Modal.Content className={`dialog ${wide ? 'dialog-wide' : ''}`} aria-describedby={undefined} onCloseAutoFocus={event => {
+        event.preventDefault();
+        if (previousFocus.current instanceof HTMLElement && previousFocus.current.isConnected) previousFocus.current.focus();
+        else document.getElementById('main-content')?.focus();
+      }}>
+        <div className="dialog-header">
+          <Modal.Title asChild><h2>{title}</h2></Modal.Title>
+          <Modal.Close asChild><IconButton aria-label="Close dialog" disabled={!dismissible}><Icon icon={Cross2Icon} /></IconButton></Modal.Close>
+        </div>
+        <div className="dialog-content">{children}</div>
+      </Modal.Content>
+    </Modal.Portal>
+  </Modal.Root>;
 }
 
 export function UnsavedChangesDialog({ onCancel, onDiscard }: { onCancel: () => void; onDiscard: () => void }) {

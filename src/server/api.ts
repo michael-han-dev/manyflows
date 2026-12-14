@@ -4,7 +4,7 @@ import { campaignInputSchema, validateFlow, type Bootstrap, type Click, type Mes
 import { ApiError, accountSelect, account, action, baseUrl, buttons, campaign, campaignSelect, contact, demoAllowed, flowRun, graphVersion, media, metaConfigured, now, one, requireValue, rows, run, statement, uid, type AccountRow, type ActionRow, type AppEnv, type CampaignRow, type PublishedCampaignRow, type ContactRow, type Env, type MediaRow, type RunRow } from './core';
 import { syncAccount } from './meta';
 import { dispatch, eventSchema } from './events';
-import { deleteStoredData } from './deletion';
+import { deleteCampaign, deleteStoredData } from './deletion';
 
 interface JobRow { id: string; account_id: string; kind: ProcessingJob['kind']; state: ProcessingJob['state']; attempts: number; error: string | null; available_at: number; received_at: number; }
 interface MessageRow { id: string; account_id: string; contact_id: string; run_id: string | null; direction: Message['direction']; channel: Message['channel']; text: string; buttons: string; status: Message['status']; created_at: number; }
@@ -74,6 +74,11 @@ api.put('/api/campaigns/:id', async c => {
   await run(c.env, 'UPDATE campaigns SET name=?,draft=?,updated_at=? WHERE id=?', input.name, JSON.stringify(input), await now(c.env), existing.id);
   return c.json(campaign(requireValue(await one<PublishedCampaignRow>(c.env, `${campaignSelect} WHERE campaigns.id=?`, existing.id))));
 });
+api.delete('/api/campaigns/:id', async c => {
+  z.object({ confirmation: z.literal('DELETE') }).parse(await c.req.json());
+  await deleteCampaign(c.env, c.req.param('id'));
+  return c.json({ ok: true });
+});
 api.post('/api/campaigns/:id/publish', async c => {
   const existing = requireValue(await one<CampaignRow>(c.env, 'SELECT * FROM campaigns WHERE id=?', c.req.param('id')));
   const input = campaignInputSchema.parse(JSON.parse(existing.draft));
@@ -92,7 +97,10 @@ api.post('/api/campaigns/:id/publish', async c => {
   const baseline = (await rows<{ id: string }>(c.env, 'SELECT id FROM media WHERE account_id=?', input.accountId)).map(item => item.id);
   const prior = existing.live_version_id ? await one<{ input: string }>(c.env, 'SELECT input FROM versions WHERE id=?', existing.live_version_id) : null;
   const retainBinding = prior && campaignInputSchema.parse(JSON.parse(prior.input)).target.kind === 'next' && input.target.kind === 'next';
-  await c.env.DB.batch([statement(c.env, 'INSERT INTO versions(id,campaign_id,input,created_at) VALUES(?,?,?,?)', versionId, existing.id, existing.draft, time), statement(c.env, "UPDATE campaigns SET status='live',live_target_kind=?,live_version_id=?,armed_at=?,baseline=?,bound_media_id=?,updated_at=? WHERE id=?", input.target.kind, versionId, retainBinding ? existing.armed_at : time, retainBinding ? existing.baseline : JSON.stringify(baseline), input.target.kind === 'specific' ? input.target.mediaId : retainBinding ? existing.bound_media_id : null, time, existing.id)]);
+  await c.env.DB.batch([
+    statement(c.env, 'INSERT INTO versions(id,campaign_id,input,created_at) SELECT ?,id,?,? FROM campaigns WHERE id=?', versionId, existing.draft, time, existing.id),
+    statement(c.env, "UPDATE campaigns SET status='live',live_target_kind=?,live_version_id=?,armed_at=?,baseline=?,bound_media_id=?,updated_at=? WHERE id=?", input.target.kind, versionId, retainBinding ? existing.armed_at : time, retainBinding ? existing.baseline : JSON.stringify(baseline), input.target.kind === 'specific' ? input.target.mediaId : retainBinding ? existing.bound_media_id : null, time, existing.id),
+  ]);
   return c.json(campaign(requireValue(await one<PublishedCampaignRow>(c.env, `${campaignSelect} WHERE campaigns.id=?`, existing.id))));
 });
 api.post('/api/campaigns/:id/pause', async c => { requireValue(await one(c.env, 'SELECT id FROM campaigns WHERE id=?', c.req.param('id'))); await run(c.env, "UPDATE campaigns SET status='paused',updated_at=? WHERE id=?", await now(c.env), c.req.param('id')); return c.json(campaign(requireValue(await one<PublishedCampaignRow>(c.env, `${campaignSelect} WHERE campaigns.id=?`, c.req.param('id'))))); });

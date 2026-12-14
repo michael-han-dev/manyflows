@@ -2,6 +2,31 @@ import { digest } from './auth';
 import { ApiError, rows, statement, type Env } from './core';
 
 type DeletionScope = { kind: 'account'; accountId: string } | { kind: 'contact'; accountId: string; contactId: string; instagramId: string };
+export async function deleteCampaign(env: Env, id: string) {
+  const journeys = 'SELECT id FROM runs WHERE campaign_id=?';
+  const activeWork = `NOT EXISTS(SELECT 1 FROM runs WHERE campaign_id=? AND lock_until>?)
+    AND NOT EXISTS(SELECT 1 FROM actions WHERE run_id IN (${journeys}) AND status='executing')
+    AND NOT EXISTS(SELECT 1 FROM outbox JOIN events ON events.id=outbox.event_id
+      WHERE outbox.state='processing' AND events.applied_at IS NULL
+      AND events.account_id=(SELECT account_id FROM campaigns WHERE id=? AND live_version_id IS NOT NULL))`;
+  const guardArgs = [id, Date.now(), id, id];
+  const guarded = (sql: string) => statement(env, `${sql} AND ${activeWork}`, id, ...guardArgs);
+  const result = await env.DB.batch([
+    guarded(`DELETE FROM clicks WHERE link_id IN (SELECT token FROM links WHERE run_id IN (${journeys}))`),
+    guarded(`DELETE FROM links WHERE run_id IN (${journeys})`),
+    guarded(`DELETE FROM response_tokens WHERE run_id IN (${journeys})`),
+    guarded(`DELETE FROM demo_requests WHERE action_id IN (SELECT id FROM actions WHERE run_id IN (${journeys}))`),
+    guarded(`DELETE FROM actions WHERE run_id IN (${journeys})`),
+    guarded(`DELETE FROM responses WHERE run_id IN (${journeys})`),
+    guarded(`UPDATE messages SET run_id=NULL WHERE run_id IN (${journeys})`),
+    guarded('DELETE FROM runs WHERE campaign_id=?'),
+    guarded('DELETE FROM versions WHERE campaign_id=?'),
+    guarded('DELETE FROM campaigns WHERE id=?'),
+    statement(env, 'SELECT id FROM campaigns WHERE id=?', id),
+  ]);
+  if (result.at(-1)?.results.length) throw new ApiError(409, 'A send or incoming event is being processed for this account. Wait for it to finish, then retry.');
+}
+
 export async function deleteStoredData(env: Env, scope: DeletionScope) {
   const personWhere = scope.kind === 'account' ? 'account_id=?' : 'contact_id=?';
   const personArgs = [scope.kind === 'account' ? scope.accountId : scope.contactId];

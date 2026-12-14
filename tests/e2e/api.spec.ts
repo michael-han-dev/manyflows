@@ -629,3 +629,132 @@ test('legacy guided follow messages become verified gates and custom follow mess
   current = await state(request);
   expect(current.campaigns.find(item => item.id === custom.id)?.draft.flow.nodes.find(node => node.id === 'follow')?.kind).toBe('message');
 });
+
+test('campaign deletion cancels waiting and delayed journeys and preserves the inbox and contacts', async ({ request, playwright }) => {
+  const reminder = `Deletion test reminder ${randomUUID()}`;
+  const flow: CampaignInput['flow'] = { entry: 'opening', nodes: [
+    { id: 'opening', kind: 'message', text: 'Want the resource?', buttons: [{ kind: 'reply', label: 'Yes', next: 'email' }], next: null },
+    { id: 'email', kind: 'collect', field: 'email', prompt: 'Which email?', next: 'resource' },
+    { id: 'resource', kind: 'message', text: 'Your resource is ready.', buttons: [{ kind: 'url', label: 'Read', url: 'https://example.com/resource' }], next: 'delay' },
+    { id: 'delay', kind: 'delay', seconds: 60, next: 'reminder' },
+    { id: 'reminder', kind: 'message', text: reminder, buttons: [], next: 'done' },
+    { id: 'done', kind: 'end', outcome: 'complete' },
+  ] };
+  const created = await campaign(request, { flow, publicReply: false });
+  const path = `/api/campaigns/${created.id}`;
+  const deletion = { data: { confirmation: 'DELETE' } };
+  const anonymous = await playwright.request.newContext({ baseURL: 'http://127.0.0.1:8788' });
+  expect((await anonymous.delete(path, deletion)).status()).toBe(401);
+  await anonymous.dispose();
+  expect((await request.delete(path, { data: { confirmation: 'delete' } })).status()).toBe(400);
+
+  const waitingUser = `waiting-${randomUUID()}`;
+  const delayedUser = `delayed-${randomUUID()}`;
+  const eventId = randomUUID();
+  await comment(request, created.keyword, waitingUser, { eventId });
+  await post(request, `${path}/publish`);
+  await comment(request, created.keyword, delayedUser);
+  const original = await state(request);
+  const [waiting, delayed] = [waitingUser, delayedUser].map(username => original.runs.find(run =>
+    run.campaignId === created.id && run.contactId === original.contacts.find(contact => contact.username === username)?.id));
+  if (!waiting || !delayed) throw new Error('Both journeys should start before deletion.');
+  expect(waiting.state).toBe('waiting');
+  expect(waiting.versionId).not.toBe(delayed.versionId);
+  await post(request, '/api/demo/respond', { accountId: 'demo-studio', username: delayedUser, runId: delayed.id, buttonIndex: 0 });
+  await post(request, '/api/demo/respond', { accountId: 'demo-studio', username: delayedUser, text: 'reader@example.com' });
+
+  const other = await campaign(request, { publicReply: false });
+  await comment(request, other.keyword, delayedUser);
+  const before = await state(request);
+  const otherJourney = before.runs.find(run => run.campaignId === other.id);
+  if (!otherJourney) throw new Error('The other campaign should have a waiting journey.');
+  const removedRuns = new Set([waiting.id, delayed.id]);
+  const history = before.messages.filter(message => message.runId && removedRuns.has(message.runId));
+  const link = history.flatMap(message => message.buttons).find(button => button.kind === 'url');
+  const due = before.runs.find(run => run.id === delayed.id);
+  if (!link || !due?.wakeAt) throw new Error('The resource link and reminder should exist before deletion.');
+  expect(due.state).toBe('delayed');
+  expect((await request.get(link.url, { maxRedirects: 0 })).status()).toBe(302);
+
+  const [deleted, repeated, visit] = await Promise.all([
+    request.delete(path, deletion), request.delete(path, deletion), request.get(link.url, { maxRedirects: 0 }),
+  ]);
+  for (const response of [deleted, repeated]) expect(response.status(), await response.text()).toBe(200);
+  expect([302, 404]).toContain(visit.status());
+  expect((await request.get(link.url, { maxRedirects: 0 })).status()).toBe(404);
+  expect((await request.post(`${path}/publish`)).status()).toBe(404);
+  expect((await request.post('/api/demo/respond', { data: { accountId: 'demo-studio', username: waitingUser, runId: waiting.id, buttonIndex: 0 } })).status()).toBe(404);
+  await post(request, '/api/demo/tick', { now: due.wakeAt + 1 });
+  await comment(request, created.keyword, waitingUser, { eventId });
+  await comment(request, created.keyword, `new-${randomUUID()}`);
+  await post(request, '/api/demo/respond', { accountId: 'demo-studio', username: delayedUser, runId: otherJourney.id, buttonIndex: 0 });
+
+  const exported = await request.get('/api/export');
+  expect(exported.ok(), await exported.text()).toBeTruthy();
+  const after = stateSchema.extend({
+    versions: z.array(z.object({ campaignId: z.string() })),
+    links: z.array(z.object({ campaignId: z.string() })),
+    responses: z.array(z.object({ runId: z.string() })),
+  }).parse(await exported.json());
+  expect(after.campaigns.some(item => item.id === created.id)).toBeFalsy();
+  expect(after.runs.some(item => item.campaignId === created.id)).toBeFalsy();
+  expect(after.versions.some(item => item.campaignId === created.id)).toBeFalsy();
+  expect(after.links.some(item => item.campaignId === created.id)).toBeFalsy();
+  expect(after.actions.some(item => removedRuns.has(item.runId))).toBeFalsy();
+  expect(after.responses.some(item => removedRuns.has(item.runId))).toBeFalsy();
+  expect(after.clicks.some(item => removedRuns.has(item.runId))).toBeFalsy();
+  expect(after.messages).toEqual(expect.arrayContaining(history.map(message => ({ ...message, runId: null }))));
+  expect(after.messages.filter(item => item.id === `demo-studio:comment:${eventId}`)).toHaveLength(1);
+  expect(after.messages.some(item => item.text === reminder)).toBeFalsy();
+  expect(after.contacts.find(item => item.username === delayedUser)?.fields.email).toBe('reader@example.com');
+  expect(after.runs.find(item => item.id === otherJourney.id)?.state).toBe('complete');
+});
+
+test('deleting a paused campaign with a send in progress can be retried after the send finishes', async ({ request }) => {
+  const created = await campaign(request, { publicReply: false });
+  const unrelated = await campaign(request, { publicReply: false });
+  const path = `/api/campaigns/${created.id}`;
+  const barrier = { accountId: 'demo-studio', nodeId: 'opening' };
+  await post(request, '/api/demo/send-barrier', { ...barrier, mode: 'arm' });
+  const sending = comment(request, created.keyword, `busy-delete-${randomUUID()}`);
+  let runId: string | undefined;
+  try {
+    await expect.poll(async () => {
+      const response = await request.get('/api/demo/send-barrier', { params: barrier });
+      return z.object({ state: z.string() }).parse(await response.json()).state;
+    }).toBe('blocked');
+    const before = await state(request);
+    runId = before.runs.find(run => run.campaignId === created.id)?.id;
+    expect(runId).toBeDefined();
+    await post(request, `${path}/pause`);
+    expect((await request.delete(path, { data: { confirmation: 'DELETE' } })).status()).toBe(409);
+    expect((await request.delete(`/api/campaigns/${unrelated.id}`, { data: { confirmation: 'DELETE' } })).status()).toBe(200);
+    const during = await state(request);
+    expect(during.campaigns.find(item => item.id === created.id)?.status).toBe('paused');
+    expect(during.campaigns.some(item => item.id === unrelated.id)).toBeFalsy();
+    expect(during.actions.find(item => item.runId === runId)?.status).toBe('executing');
+    expect(during.messages.some(item => item.runId === runId && item.direction === 'in')).toBeTruthy();
+  } finally {
+    await post(request, '/api/demo/send-barrier', { ...barrier, mode: 'release' });
+    await sending;
+  }
+  expect((await request.delete(path, { data: { confirmation: 'DELETE' } })).status()).toBe(200);
+  const after = await state(request);
+  expect(after.runs.some(run => run.id === runId)).toBeFalsy();
+  expect(after.campaigns.some(item => item.id === created.id)).toBeFalsy();
+});
+
+test('deleting a campaign waiting for the next publication frees the account slot', async ({ request }) => {
+  const created = await campaign(request, { accountId: 'demo-notes', target: { kind: 'next' } });
+  const path = `/api/campaigns/${created.id}`;
+  expect((await state(request)).campaigns.find(item => item.id === created.id)?.boundMediaId).toBeNull();
+  expect((await request.delete(path, { data: { confirmation: 'DELETE' } })).status()).toBe(200);
+  const replacement = await campaign(request, { accountId: 'demo-notes', target: { kind: 'next' } });
+  const replacementPath = `/api/campaigns/${replacement.id}`;
+  const [publish, deleted] = await Promise.all([
+    request.post(`${replacementPath}/publish`), request.delete(replacementPath, { data: { confirmation: 'DELETE' } }),
+  ]);
+  expect([200, 404]).toContain(publish.status());
+  expect(deleted.status()).toBe(200);
+  expect((await state(request)).campaigns.some(item => item.id === replacement.id)).toBeFalsy();
+});

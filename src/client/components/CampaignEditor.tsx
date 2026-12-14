@@ -24,10 +24,11 @@ type Props = {
   campaign: Campaign | null; initial: CampaignInput; accounts: Account[]; media: Media[];
   onBack: () => void; onSave: (input: CampaignInput, publish: boolean) => Promise<void>;
   onPause: () => Promise<void>; onDuplicate: (accountId: string) => Promise<void>;
+  onDelete: (campaign: Campaign, dirty: boolean) => void;
   onDirtyChange: (dirty: boolean) => void;
 };
 
-export function CampaignEditor({ campaign, initial, accounts, media, onBack, onSave, onPause, onDuplicate, onDirtyChange }: Props) {
+export function CampaignEditor({ campaign, initial, accounts, media, onBack, onSave, onPause, onDuplicate, onDelete, onDirtyChange }: Props) {
   const [draft, setDraft] = useState(initial);
   const [saved, setSaved] = useState(JSON.stringify(initial));
   const [cached, setCached] = useState(() => readTemplate(initial.flow));
@@ -115,6 +116,7 @@ export function CampaignEditor({ campaign, initial, accounts, media, onBack, onS
         {campaign && <MoreActions label="More campaign actions" disabled={Boolean(busy)} actions={[
           ...(campaign.status === 'live' ? [{ label: 'Pause', icon: Pause, run: () => void perform('pause', onPause) }] : []),
           { label: 'Duplicate', icon: Copy, run: () => setShowDuplicate(true) },
+          { label: 'Delete campaign', icon: Trash2, destructive: true, run: () => onDelete(campaign, dirty) },
         ]} />}
       </div>
     </div>
